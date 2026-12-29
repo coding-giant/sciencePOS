@@ -210,6 +210,7 @@
   .cart-line:last-child { border-bottom:none; }
   .cart-price-input { width:84px; padding:6px 8px; font-size:13px; font-family: var(--mono); }
   .qty-stepper { display:flex; align-items:center; gap:8px; }
+  .cart-qty-input { width:64px; padding:6px 4px; text-align:center; font-size:14px; font-family: var(--mono); }
   .qty-stepper button { width:28px; height:28px; border-radius:50%; border:1px solid var(--border); background:var(--surface-2); font-size:15px; cursor:pointer; color:var(--text); }
 
   .stat-grid { display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-bottom:14px; }
@@ -269,13 +270,21 @@
     var now = Date.now();
     return {
       shopName: "My Shop",
-      pins: { admin: "1234", cashier: "1111" },
+      pins: { admin: "1234" },
+      cashiers: [{ id: "c1", name: "Cashier 1", pin: "1111" }],
       items: [],
       sales: [],
       debts: [],
       printMethod: "rawbt",
       subscription: { activatedAt: now, expiresAt: now + SUBSCRIPTION_PERIOD_MS }
     };
+  }
+
+  function ensureCashiers(parsed){
+    if(!parsed.cashiers || !parsed.cashiers.length){
+      var oldPin = (parsed.pins && parsed.pins.cashier) ? parsed.pins.cashier : "1111";
+      parsed.cashiers = [{ id: "c1", name: "Cashier 1", pin: oldPin }];
+    }
   }
 
   function loadData(){
@@ -285,7 +294,8 @@
       var parsed = JSON.parse(raw);
       if(!parsed.items) parsed.items = [];
       if(!parsed.sales) parsed.sales = [];
-      if(!parsed.pins) parsed.pins = { admin:"1234", cashier:"1111" };
+      if(!parsed.pins) parsed.pins = { admin:"1234" };
+      ensureCashiers(parsed);
       if(!parsed.shopName) parsed.shopName = "My Shop";
       if(!parsed.debts) parsed.debts = [];
       if(!parsed.printMethod) parsed.printMethod = "rawbt";
@@ -329,7 +339,8 @@
       var parsed = JSON.parse(raw);
       if(!parsed.items) parsed.items = [];
       if(!parsed.sales) parsed.sales = [];
-      if(!parsed.pins) parsed.pins = { admin:"1234", cashier:"1111" };
+      if(!parsed.pins) parsed.pins = { admin:"1234" };
+      ensureCashiers(parsed);
       if(!parsed.shopName) parsed.shopName = "My Shop";
       if(!parsed.debts) parsed.debts = [];
       if(!parsed.printMethod) parsed.printMethod = "rawbt";
@@ -375,6 +386,7 @@
     cloudUnsubscribe = cloudDocRef.onSnapshot(function(snap){
       if(!snap.exists) return;
       DATA = snap.data();
+      ensureCashiers(DATA); if(!DATA.pins) DATA.pins = { admin:"1234" };
       saveLocalOnly();
       render();
     }, function(err){ console.error("cloud sync error", err); });
@@ -393,6 +405,7 @@
       ref.get().then(function(snap){
         if(snap.exists){
           DATA = snap.data();
+          ensureCashiers(DATA); if(!DATA.pins) DATA.pins = { admin:"1234" };
           saveLocalOnly();
           render();
         }
@@ -444,6 +457,7 @@
       currentShopId = id;
       saveShopId(id);
       DATA = snap.data();
+      ensureCashiers(DATA); if(!DATA.pins) DATA.pins = { admin:"1234" };
       saveLocalOnly();
       state.screen = "role";
       render();
@@ -464,6 +478,7 @@
     reportCustomTo: "",
     cart: {}, // itemId -> qty
     checkoutPayment: { type: "cash", name: "", phone: "" },
+    currentCashier: null,
     editingItemId: null,
     lastReceipt: null
   };
@@ -488,6 +503,8 @@
   }
 
   function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
+  function round3(n){ return Math.round(n*1000)/1000; }
+  function fmtQty(n){ return String(round3(n)); }
   function money(n){ return (Math.round(n*100)/100).toFixed(2); }
   function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 
@@ -557,7 +574,7 @@
     lines.push(lineChar("-", W));
     sale.lines.forEach(function(l){
       lines.push(padRight(l.name, W));
-      var qtyPrice = l.qty + " x " + money(l.sellPrice);
+      var qtyPrice = fmtQty(l.qty) + " x " + money(l.sellPrice);
       var lineTotal = money(l.qty * l.sellPrice);
       lines.push(padRight(qtyPrice, W - 10) + padLeft(lineTotal, 10));
     });
@@ -610,10 +627,23 @@
 
   // ---------------- auth ----------------
   function tryPin(role, pin){
-    if(DATA.pins[role] === pin){
-      state.screen = role;
+    if(role === "admin"){
+      if(DATA.pins.admin === pin){
+        state.screen = "admin";
+        state.pendingRole = null;
+        state.adminTab = "stock";
+        render();
+      } else {
+        toast("Wrong PIN");
+      }
+      return;
+    }
+    // cashier
+    var match = DATA.cashiers.find(function(c){ return c.pin === pin; });
+    if(match){
+      state.currentCashier = { id: match.id, name: match.name };
+      state.screen = "cashier";
       state.pendingRole = null;
-      if(role === "admin") state.adminTab = "stock";
       render();
     } else {
       toast("Wrong PIN");
@@ -621,6 +651,7 @@
   }
 
   function logout(){
+    state.currentCashier = null;
     state.screen = "role";
     state.cart = {};
     render();
@@ -644,7 +675,7 @@
   function restockItem(id, addQty, newBuy, newSell){
     var item = DATA.items.find(function(i){ return i.id === id; });
     if(!item) return;
-    item.qty += addQty;
+    item.qty = round3(item.qty + addQty);
     if(!isNaN(newBuy)) item.buyPrice = newBuy;
     if(!isNaN(newSell)) item.sellPrice = newSell;
     saveData();
@@ -674,20 +705,30 @@
     if(!item || item.qty <= 0) return;
     var entry = state.cart[id];
     var curQty = entry ? entry.qty : 0;
-    if(curQty >= item.qty){ toast("No more stock left"); return; }
-    if(entry){ entry.qty += 1; }
-    else { state.cart[id] = { qty: 1, price: item.sellPrice }; }
+    var remaining = round3(item.qty - curQty);
+    if(remaining <= 0){ toast("No more stock left"); return; }
+    var addBy = Math.min(1, remaining);
+    if(entry){ entry.qty = round3(entry.qty + addBy); }
+    else { state.cart[id] = { qty: addBy, price: item.sellPrice }; }
     render();
   }
   function changeCartQty(id, delta){
     var item = DATA.items.find(function(i){ return i.id === id; });
     var entry = state.cart[id];
     var cur = entry ? entry.qty : 0;
-    var next = cur + delta;
+    var next = round3(cur + delta);
     if(next <= 0){ delete state.cart[id]; }
-    else if(item && next > item.qty){ toast("Only " + item.qty + " in stock"); return; }
+    else if(item && next > item.qty){ toast("Only " + fmtQty(item.qty) + " in stock"); return; }
     else { entry.qty = next; }
     render();
+  }
+  function setCartQty(id, qty){
+    var entry = state.cart[id];
+    if(!entry) return;
+    entry.qty = isNaN(qty) ? 0 : qty;
+  }
+  function pruneCart(){
+    Object.keys(state.cart).forEach(function(id){ if(!(state.cart[id].qty > 0)) delete state.cart[id]; });
   }
   function setCartPrice(id, price){
     var entry = state.cart[id];
@@ -714,14 +755,15 @@
       var qty = entry.qty;
       var price = entry.price;
       lines.push({ itemId: id, name: item.name, qty: qty, sellPrice: price, listPrice: item.sellPrice, buyPrice: item.buyPrice });
-      item.qty -= qty;
+      item.qty = round3(item.qty - qty);
     });
     var total = lines.reduce(function(s,l){ return s + l.qty*l.sellPrice; }, 0);
     var profit = lines.reduce(function(s,l){ return s + l.qty*(l.sellPrice - l.buyPrice); }, 0);
-    var sale = { id: uid(), timestamp: Date.now(), lines: lines, total: total, profit: profit, paymentType: paymentInfo.type };
+    var soldBy = state.currentCashier ? state.currentCashier.name : "Admin";
+    var sale = { id: uid(), timestamp: Date.now(), lines: lines, total: total, profit: profit, paymentType: paymentInfo.type, soldBy: soldBy };
     DATA.sales.push(sale);
     if(paymentInfo.type === "credit"){
-      var itemsDesc = lines.map(function(l){ return l.qty + "x " + l.name; }).join(", ");
+      var itemsDesc = lines.map(function(l){ return fmtQty(l.qty) + "x " + l.name; }).join(", ");
       addDebt({
         name: paymentInfo.name,
         phone: paymentInfo.phone || "",
@@ -761,6 +803,7 @@
   function reportSummary(sales){
     var revenue = 0, cost = 0, profit = 0, count = sales.length;
     var perItem = {};
+    var perCashier = {};
     sales.forEach(function(s){
       revenue += s.total; profit += s.profit;
       s.lines.forEach(function(l){
@@ -770,8 +813,13 @@
         perItem[l.name].revenue += l.qty*l.sellPrice;
         perItem[l.name].profit += l.qty*(l.sellPrice-l.buyPrice);
       });
+      var who = s.soldBy || "Admin";
+      if(!perCashier[who]) perCashier[who] = { count:0, revenue:0, profit:0 };
+      perCashier[who].count += 1;
+      perCashier[who].revenue += s.total;
+      perCashier[who].profit += s.profit;
     });
-    return { revenue: revenue, cost: cost, profit: profit, count: count, perItem: perItem };
+    return { revenue: revenue, cost: cost, profit: profit, count: count, perItem: perItem, perCashier: perCashier };
   }
 
   // ---------------- render ----------------
@@ -917,7 +965,7 @@
       '<h2 class="section-title">Add stock item</h2>'+
       '<label class="field">Item name</label><input id="newName" placeholder="e.g. Cooking oil 1L">'+
       '<div class="row">'+
-        '<div><label class="field">Quantity</label><input id="newQty" type="number" inputmode="numeric" placeholder="0"></div>'+
+        '<div><label class="field">Quantity</label><input id="newQty" type="number" step="any" inputmode="decimal" placeholder="0"></div>'+
         '<div><label class="field">Buying price</label><input id="newBuy" type="number" inputmode="decimal" placeholder="0.00"></div>'+
         '<div><label class="field">Selling price</label><input id="newSell" type="number" inputmode="decimal" placeholder="0.00"></div>'+
       '</div>'+
@@ -930,8 +978,8 @@
     } else {
       DATA.items.forEach(function(item){
         var pill = item.qty === 0 ? '<span class="pill pill-danger">Out of stock</span>'
-                 : item.qty <= LOW_STOCK ? '<span class="pill pill-warn">Low: '+item.qty+'</span>'
-                 : '<span class="pill pill-ok">'+item.qty+' in stock</span>';
+                 : item.qty <= LOW_STOCK ? '<span class="pill pill-warn">Low: '+fmtQty(item.qty)+'</span>'
+                 : '<span class="pill pill-ok">'+fmtQty(item.qty)+' in stock</span>';
         html += '<div class="item-row">'+
           '<div><div class="item-name">'+esc(item.name)+'</div>'+
           '<div class="item-meta">Buy '+money(item.buyPrice)+' · Sell '+money(item.sellPrice)+' · '+pill+'</div></div>'+
@@ -1030,7 +1078,21 @@
       html += '<table class="report-table"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Revenue</th><th class="num">Profit</th></tr></thead><tbody>';
       names.sort(function(a,b){ return sum.perItem[b].revenue - sum.perItem[a].revenue; }).forEach(function(n){
         var row = sum.perItem[n];
-        html += '<tr><td>'+esc(n)+'</td><td class="num">'+row.qty+'</td><td class="num">'+money(row.revenue)+'</td><td class="num">'+money(row.profit)+'</td></tr>';
+        html += '<tr><td>'+esc(n)+'</td><td class="num">'+fmtQty(row.qty)+'</td><td class="num">'+money(row.revenue)+'</td><td class="num">'+money(row.profit)+'</td></tr>';
+      });
+      html += '</tbody></table>';
+    }
+    html += '</div>';
+
+    html += '<div class="card"><h2 class="section-title">By cashier</h2>';
+    var cashierNames = Object.keys(sum.perCashier);
+    if(cashierNames.length === 0){
+      html += '<div class="empty">No sales in this period.</div>';
+    } else {
+      html += '<table class="report-table"><thead><tr><th>Cashier</th><th class="num">Sales</th><th class="num">Revenue</th><th class="num">Profit</th></tr></thead><tbody>';
+      cashierNames.sort(function(a,b){ return sum.perCashier[b].revenue - sum.perCashier[a].revenue; }).forEach(function(n){
+        var row = sum.perCashier[n];
+        html += '<tr><td>'+esc(n)+'</td><td class="num">'+row.count+'</td><td class="num">'+money(row.revenue)+'</td><td class="num">'+money(row.profit)+'</td></tr>';
       });
       html += '</tbody></table>';
     }
@@ -1046,7 +1108,7 @@
         var overrideBadge = overridden ? '<span class="pill pill-warn" style="margin-left:6px;">Price changed</span>' : "";
         html += '<div class="item-row" data-sale="'+s.id+'" style="cursor:pointer;"><div>'+
           '<div class="item-name">'+money(s.total)+overrideBadge+'</div>'+
-          '<div class="item-meta">'+new Date(s.timestamp).toLocaleString()+' · '+s.lines.length+' item(s)'+(s.paymentType==="credit"?" · on credit":"")+'</div>'+
+          '<div class="item-meta">'+new Date(s.timestamp).toLocaleString()+' · '+esc(s.soldBy || "Admin")+' · '+s.lines.length+' item(s)'+(s.paymentType==="credit"?" · on credit":"")+'</div>'+
         '</div><span class="pill pill-ok">+'+money(s.profit)+' profit</span></div>';
       });
     }
@@ -1055,6 +1117,23 @@
   }
   function rangeBtn(id,label){ return '<button data-range="'+id+'" class="'+(state.reportRange===id?"active":"")+'">'+label+'</button>'; }
   function statCard(label,value,colorVar){ return '<div class="stat-card" style="border-top-color:var('+(colorVar||"--accent")+')"><div class="label">'+label+'</div><div class="value">'+value+'</div></div>'; }
+
+  function renderCashierList(){
+    if(!DATA.cashiers || DATA.cashiers.length === 0){
+      return '<div class="empty">No cashiers yet.</div>';
+    }
+    var html = "";
+    DATA.cashiers.forEach(function(c){
+      html += '<div class="item-row">'+
+        '<div><div class="item-name">'+esc(c.name)+'</div><div class="item-meta">PIN: '+esc(c.pin)+'</div></div>'+
+        '<div class="item-actions">'+
+          '<button class="icon-btn" data-editcashier="'+c.id+'">Edit</button>'+
+          '<button class="icon-btn" data-delcashier="'+c.id+'">Delete</button>'+
+        '</div>'+
+      '</div>';
+    });
+    return html;
+  }
 
   function renderSettingsTab(){
     var daysLeft = daysLeftOnSubscription();
@@ -1083,10 +1162,17 @@
       '<button class="btn btn-outline" id="saveShopName" style="margin-top:12px;">Save name</button>'+
       '</div>'+
       '<div class="card">'+
-      '<h2 class="section-title">Change PINs</h2>'+
+      '<h2 class="section-title">Admin PIN</h2>'+
       '<label class="field">Admin PIN</label><input id="adminPinInput" inputmode="numeric" value="'+esc(DATA.pins.admin)+'">'+
-      '<label class="field">Cashier PIN</label><input id="cashierPinInput" inputmode="numeric" value="'+esc(DATA.pins.cashier)+'">'+
-      '<button class="btn btn-outline" id="savePins" style="margin-top:12px;">Save PINs</button>'+
+      '<button class="btn btn-outline" id="savePins" style="margin-top:12px;">Save admin PIN</button>'+
+      '</div>'+
+      '<div class="card">'+
+      '<h2 class="section-title">Cashiers</h2>'+
+      '<p class="muted-note">Each cashier gets their own name and PIN, so every sale is tracked to whoever made it.</p>'+
+      renderCashierList()+
+      '<label class="field">New cashier name</label><input id="newCashierName" placeholder="e.g. Mary">'+
+      '<label class="field">PIN</label><input id="newCashierPin" inputmode="numeric" placeholder="4-digit PIN">'+
+      '<button class="btn btn-outline" id="addCashierBtn" style="margin-top:10px;">Add cashier</button>'+
       '</div>'+
       '<div class="card">'+
       '<h2 class="section-title">Printer</h2>'+
@@ -1178,8 +1264,32 @@
       });
       app.querySelector("#savePins").addEventListener("click", function(){
         DATA.pins.admin = app.querySelector("#adminPinInput").value.trim() || DATA.pins.admin;
-        DATA.pins.cashier = app.querySelector("#cashierPinInput").value.trim() || DATA.pins.cashier;
-        saveData(); toast("PINs updated");
+        saveData(); toast("Admin PIN updated");
+      });
+      app.querySelector("#addCashierBtn").addEventListener("click", function(){
+        var name = app.querySelector("#newCashierName").value.trim();
+        var pin = app.querySelector("#newCashierPin").value.trim();
+        if(!name){ toast("Enter a cashier name"); return; }
+        if(!pin){ toast("Enter a PIN"); return; }
+        var clash = DATA.cashiers.some(function(c){ return c.pin === pin; });
+        if(clash){ toast("That PIN is already used by another cashier"); return; }
+        DATA.cashiers.push({ id: uid(), name: name, pin: pin });
+        saveData();
+        render();
+      });
+      app.querySelectorAll("[data-editcashier]").forEach(function(b){
+        b.addEventListener("click", function(){ openEditCashier(b.getAttribute("data-editcashier")); });
+      });
+      app.querySelectorAll("[data-delcashier]").forEach(function(b){
+        b.addEventListener("click", function(){
+          var id = b.getAttribute("data-delcashier");
+          if(DATA.cashiers.length <= 1){ toast("You need at least one cashier"); return; }
+          showConfirm("Delete this cashier? They won't be able to log in anymore.", function(){
+            DATA.cashiers = DATA.cashiers.filter(function(c){ return c.id !== id; });
+            saveData();
+            render();
+          });
+        });
       });
       app.querySelector("#testPrintBtn").addEventListener("click", function(){
         printText(center(DATA.shopName,32)+"\n"+lineChar("-",32)+"\nTest print\n"+new Date().toLocaleString()+"\n\n"+lineChar("-",32)+"\n"+center("Developed by Sakitech",32)+"\n"+center("Solutions",32)+"\n"+center("0724335960",32)+"\n\n\n");
@@ -1208,7 +1318,8 @@
             }
             showConfirm("Restore this backup? It will replace all current stock and sales data on this phone.", function(){
               DATA = parsed;
-              if(!DATA.pins) DATA.pins = { admin:"1234", cashier:"1111" };
+              if(!DATA.pins) DATA.pins = { admin:"1234" };
+              ensureCashiers(DATA);
               if(!DATA.shopName) DATA.shopName = "My Shop";
               if(!DATA.catalog) DATA.catalog = [];
               saveData();
@@ -1271,7 +1382,7 @@
       var priceNote = overridden ? ' <span style="color:var(--warn);font-size:11px;">(usual '+money(l.listPrice)+')</span>' : "";
       return '<tr>'+
         '<td>'+esc(l.name)+'</td>'+
-        '<td class="num">'+l.qty+'</td>'+
+        '<td class="num">'+fmtQty(l.qty)+'</td>'+
         '<td class="num">'+money(l.sellPrice)+priceNote+'</td>'+
         '<td class="num">'+money(l.qty*l.sellPrice)+'</td>'+
       '</tr>';
@@ -1333,8 +1444,8 @@
     backdrop.innerHTML = '<div class="modal-sheet">'+
       '<div class="modal-close"><button aria-label="Close">✕</button></div>'+
       '<h3>Restock '+esc(item.name)+'</h3>'+
-      '<p class="muted-note">Currently '+item.qty+' in stock.</p>'+
-      '<label class="field">Quantity to add</label><input id="restockQty" type="number" inputmode="numeric" placeholder="0" autofocus>'+
+      '<p class="muted-note">Currently '+fmtQty(item.qty)+' in stock.</p>'+
+      '<label class="field">Quantity to add</label><input id="restockQty" type="number" step="any" inputmode="decimal" placeholder="0" autofocus>'+
       '<div class="row">'+
         '<div><label class="field">Buying price</label><input id="restockBuy" type="number" value="'+item.buyPrice+'"></div>'+
         '<div><label class="field">Selling price</label><input id="restockSell" type="number" value="'+item.sellPrice+'"></div>'+
@@ -1358,6 +1469,35 @@
     });
   }
 
+  function openEditCashier(id){
+    var c = DATA.cashiers.find(function(x){ return x.id === id; });
+    if(!c) return;
+    var backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.innerHTML = '<div class="modal-sheet">'+
+      '<div class="modal-close"><button aria-label="Close">✕</button></div>'+
+      '<h3>Edit cashier</h3>'+
+      '<label class="field">Name</label><input id="editCashierName" value="'+esc(c.name)+'">'+
+      '<label class="field">PIN</label><input id="editCashierPin" inputmode="numeric" value="'+esc(c.pin)+'">'+
+      '<button class="btn btn-primary" id="saveCashierEditBtn" style="margin-top:14px;">Save changes</button>'+
+      '</div>';
+    document.body.appendChild(backdrop);
+    function close(){ backdrop.remove(); }
+    backdrop.querySelector(".modal-close button").addEventListener("click", close);
+    backdrop.addEventListener("click", function(e){ if(e.target === backdrop) close(); });
+    backdrop.querySelector("#saveCashierEditBtn").addEventListener("click", function(){
+      var name = backdrop.querySelector("#editCashierName").value.trim();
+      var pin = backdrop.querySelector("#editCashierPin").value.trim();
+      if(!name || !pin){ toast("Fill in both fields"); return; }
+      var clash = DATA.cashiers.some(function(x){ return x.id !== id && x.pin === pin; });
+      if(clash){ toast("That PIN is already used by another cashier"); return; }
+      c.name = name; c.pin = pin;
+      saveData();
+      close();
+      render();
+    });
+  }
+
   function openEditItem(id){
     var item = DATA.items.find(function(i){ return i.id === id; });
     if(!item) return;
@@ -1368,7 +1508,7 @@
       '<h3>Edit item</h3>'+
       '<label class="field">Item name</label><input id="editName" value="'+esc(item.name)+'">'+
       '<div class="row">'+
-        '<div><label class="field">Quantity</label><input id="editQty" type="number" value="'+item.qty+'"></div>'+
+        '<div><label class="field">Quantity</label><input id="editQty" type="number" step="any" inputmode="decimal" value="'+item.qty+'"></div>'+
         '<div><label class="field">Buying price</label><input id="editBuy" type="number" value="'+item.buyPrice+'"></div>'+
         '<div><label class="field">Selling price</label><input id="editSell" type="number" value="'+item.sellPrice+'"></div>'+
       '</div>'+
@@ -1434,7 +1574,7 @@
       html += '<button class="product-tile'+(disabled?" disabled":"")+'" style="--tile-hue:'+hue+'" data-add="'+item.id+'" '+(disabled?"disabled":"")+'>'+
         '<div class="pname">'+esc(item.name)+'</div>'+
         '<div class="pprice">'+money(item.sellPrice)+'</div>'+
-        '<div class="pstock">'+(disabled ? "Out of stock" : item.qty+" left")+'</div>'+
+        '<div class="pstock">'+(disabled ? "Out of stock" : fmtQty(item.qty)+" left")+'</div>'+
       '</button>';
     });
     html += '</div>';
@@ -1443,20 +1583,69 @@
 
   function renderCartBarHtml(){
     var cartIds = Object.keys(state.cart);
-    var count = cartIds.reduce(function(s,id){ return s + state.cart[id].qty; }, 0);
+    var count = round3(cartIds.reduce(function(s,id){ return s + state.cart[id].qty; }, 0));
     if(count === 0) return "";
     return '<div class="cart-bar">'+
-      '<div class="cart-summary"><span>'+count+' item(s) in cart</span><strong>'+money(cartTotal())+'</strong></div>'+
+      '<div class="cart-summary"><span>'+fmtQty(count)+' item(s) in cart</span><strong>'+money(cartTotal())+'</strong></div>'+
       '<button class="btn btn-primary" id="viewCartBtn">Review &amp; checkout</button>'+
       '</div>';
   }
 
   function wireProductGrid(){
     app.querySelectorAll("[data-add]").forEach(function(b){
-      b.addEventListener("click", function(){ addToCart(b.getAttribute("data-add")); });
+      b.addEventListener("click", function(){ openQtyModal(b.getAttribute("data-add")); });
     });
     var cartBtn = app.querySelector("#viewCartBtn");
     if(cartBtn) cartBtn.addEventListener("click", openCartModal);
+  }
+
+  // Add an exact (possibly decimal) quantity of an item to the cart.
+  function addToCartQty(id, qty){
+    var item = DATA.items.find(function(i){ return i.id === id; });
+    if(!item) return false;
+    if(!(qty > 0)){ toast("Enter a quantity"); return false; }
+    var entry = state.cart[id];
+    var remaining = round3(item.qty - (entry ? entry.qty : 0));
+    if(qty > remaining){ toast("Only " + fmtQty(remaining) + " left in stock"); return false; }
+    if(entry){ entry.qty = round3(entry.qty + qty); }
+    else { state.cart[id] = { qty: round3(qty), price: item.sellPrice }; }
+    return true;
+  }
+
+  function openQtyModal(id){
+    var item = DATA.items.find(function(i){ return i.id === id; });
+    if(!item || item.qty <= 0) return;
+    var inCart = state.cart[id] ? state.cart[id].qty : 0;
+    var left = round3(item.qty - inCart);
+    if(left <= 0){ toast("No more stock left"); return; }
+    var backdrop = document.createElement("div");
+    backdrop.className = "modal-backdrop";
+    backdrop.innerHTML = '<div class="modal-sheet">'+
+      '<div class="modal-close"><button aria-label="Close">✕</button></div>'+
+      '<h3>'+esc(item.name)+'</h3>'+
+      '<p class="muted-note">'+money(item.sellPrice)+' each · '+fmtQty(left)+' available'+(inCart ? ' ('+fmtQty(inCart)+' already in cart)' : '')+'</p>'+
+      '<label class="field">Quantity (decimals allowed, e.g. 1.4)</label>'+
+      '<input id="qtyModalInput" type="number" step="any" min="0" inputmode="decimal" value="1" style="font-size:20px; font-family:var(--mono);">'+
+      '<div class="cart-summary" style="margin-top:12px;"><span>Amount</span><strong id="qtyModalAmount">'+money(item.sellPrice)+'</strong></div>'+
+      '<button class="btn btn-primary" id="qtyModalAddBtn" style="margin-top:6px;">Add to cart</button>'+
+      '</div>';
+    document.body.appendChild(backdrop);
+    var input = backdrop.querySelector("#qtyModalInput");
+    function close(){ backdrop.remove(); }
+    function refreshAmount(){
+      var q = parseFloat(input.value);
+      backdrop.querySelector("#qtyModalAmount").textContent = money((isNaN(q) ? 0 : q) * item.sellPrice);
+    }
+    function add(){
+      var q = parseFloat(input.value);
+      if(addToCartQty(id, q)){ close(); render(); }
+    }
+    input.addEventListener("input", refreshAmount);
+    input.addEventListener("keydown", function(e){ if(e.key === "Enter") add(); });
+    backdrop.querySelector("#qtyModalAddBtn").addEventListener("click", add);
+    backdrop.querySelector(".modal-close button").addEventListener("click", close);
+    backdrop.addEventListener("click", function(e){ if(e.target === backdrop) close(); });
+    setTimeout(function(){ input.focus(); input.select(); }, 50);
   }
 
   function openCartModal(){
@@ -1478,7 +1667,9 @@
           '<div class="item-meta" data-price-note-for="'+id+'" style="margin-top:2px;">'+priceNote+'</div>'+
         '</div>'+
         '<div class="qty-stepper">'+
-          '<button data-dec="'+id+'">−</button><span>'+entry.qty+'</span><button data-inc="'+id+'">+</button>'+
+          '<button data-dec="'+id+'">−</button>'+
+          '<input type="number" step="any" min="0" inputmode="decimal" class="cart-qty-input" data-qty="'+id+'" value="'+entry.qty+'">'+
+          '<button data-inc="'+id+'">+</button>'+
         '</div>'+
       '</div>';
     }).join("");
@@ -1507,6 +1698,21 @@
       '</div>';
     document.body.appendChild(backdrop);
     function close(){ backdrop.remove(); }
+    backdrop.querySelectorAll(".cart-qty-input").forEach(function(inp){
+      inp.addEventListener("input", function(){
+        var id = inp.getAttribute("data-qty");
+        var item = DATA.items.find(function(i){ return i.id === id; });
+        var q = parseFloat(inp.value);
+        if(item && q > item.qty){
+          q = item.qty;
+          inp.value = fmtQty(q);
+          toast("Only " + fmtQty(item.qty) + " in stock");
+        }
+        setCartQty(id, q);
+        var totalEl = backdrop.querySelector("#cartModalTotal");
+        if(totalEl) totalEl.textContent = money(cartTotal());
+      });
+    });
     backdrop.querySelectorAll(".cart-price-input").forEach(function(inp){
       inp.addEventListener("input", function(){
         var id = inp.getAttribute("data-price");
@@ -1528,8 +1734,8 @@
         if(p) pay.phone = p.value;
       }
     }
-    backdrop.querySelector(".modal-close button").addEventListener("click", function(){ close(); render(); });
-    backdrop.addEventListener("click", function(e){ if(e.target === backdrop){ close(); render(); } });
+    backdrop.querySelector(".modal-close button").addEventListener("click", function(){ close(); pruneCart(); render(); });
+    backdrop.addEventListener("click", function(e){ if(e.target === backdrop){ close(); pruneCart(); render(); } });
     backdrop.querySelectorAll("[data-inc]").forEach(function(b){
       b.addEventListener("click", function(){ changeCartQty(b.getAttribute("data-inc"), 1); close(); openCartModal(); });
     });
@@ -1547,6 +1753,8 @@
     backdrop.querySelector("#checkoutBtn").addEventListener("click", function(){
       var invalid = Object.keys(state.cart).some(function(id){ return !(state.cart[id].price > 0); });
       if(invalid){ toast("Enter a valid price for every item"); return; }
+      var badQty = Object.keys(state.cart).some(function(id){ return !(state.cart[id].qty > 0); });
+      if(badQty){ toast("Enter a quantity for every item"); return; }
       var paymentInfo = { type: pay.type };
       if(pay.type === "credit"){
         var name = backdrop.querySelector("#ccName").value.trim();
