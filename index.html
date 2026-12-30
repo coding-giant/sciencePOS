@@ -1113,10 +1113,39 @@
       });
     }
     html += '</div>';
+
+    var todayStr = new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+    html += '<div class="card">'+
+      '<h2 class="section-title">Clear old sales</h2>'+
+      '<p class="muted-note">Removes sales made <strong>before</strong> the date you pick, so your reports start fresh from that day. Debtor records are not touched.</p>'+
+      '<label class="field">Clear sales before</label>'+
+      '<input type="date" id="clearBefore" value="'+todayStr+'">'+
+      '<label style="display:flex; gap:8px; align-items:flex-start; margin-top:12px; font-size:13px;">'+
+        '<input type="checkbox" id="clearRestock" style="width:auto; margin-top:2px;">'+
+        '<span>Put the sold items back into stock (tick this only if those were test sales)</span>'+
+      '</label>'+
+      '<button class="btn btn-danger" id="clearSalesBtn" style="margin-top:12px;">Clear sales</button>'+
+      '</div>';
     return html;
   }
   function rangeBtn(id,label){ return '<button data-range="'+id+'" class="'+(state.reportRange===id?"active":"")+'">'+label+'</button>'; }
   function statCard(label,value,colorVar){ return '<div class="stat-card" style="border-top-color:var('+(colorVar||"--accent")+')"><div class="label">'+label+'</div><div class="value">'+value+'</div></div>'; }
+
+  function clearSalesBefore(dateStr, restock){
+    var cutoff = new Date(dateStr + "T00:00:00").getTime();
+    var removed = DATA.sales.filter(function(s){ return s.timestamp < cutoff; });
+    DATA.sales = DATA.sales.filter(function(s){ return s.timestamp >= cutoff; });
+    if(restock){
+      removed.forEach(function(sale){
+        sale.lines.forEach(function(l){
+          var item = DATA.items.find(function(i){ return i.id === l.itemId; });
+          if(item) item.qty = round3(item.qty + l.qty);
+        });
+      });
+    }
+    saveData();
+    return removed.length;
+  }
 
   function renderCashierList(){
     if(!DATA.cashiers || DATA.cashiers.length === 0){
@@ -1239,6 +1268,21 @@
       if(toInput) toInput.addEventListener("change", function(){ state.reportCustomTo = toInput.value; render(); });
       app.querySelectorAll("[data-sale]").forEach(function(row){
         row.addEventListener("click", function(){ openSaleDetail(row.getAttribute("data-sale")); });
+      });
+      app.querySelector("#clearSalesBtn").addEventListener("click", function(){
+        var dateStr = app.querySelector("#clearBefore").value;
+        if(!dateStr){ toast("Pick a date"); return; }
+        var restock = app.querySelector("#clearRestock").checked;
+        var cutoff = new Date(dateStr + "T00:00:00").getTime();
+        var count = DATA.sales.filter(function(s){ return s.timestamp < cutoff; }).length;
+        if(count === 0){ toast("No sales before that date"); return; }
+        showConfirm("Delete " + count + " sale(s) made before " + new Date(cutoff).toLocaleDateString() + "?" +
+          (restock ? " The items will be put back into stock." : " Stock levels will stay as they are.") +
+          " This cannot be undone — download a backup first if unsure.", function(){
+          var n = clearSalesBefore(dateStr, restock);
+          toast(n + " sale(s) cleared");
+          render();
+        });
       });
     }
 
