@@ -275,12 +275,14 @@
       items: [],
       sales: [],
       debts: [],
+      expenses: [],
       printMethod: "rawbt",
       subscription: { activatedAt: now, expiresAt: now + SUBSCRIPTION_PERIOD_MS }
     };
   }
 
   function ensureCashiers(parsed){
+    if(!parsed.expenses) parsed.expenses = [];
     if(!parsed.cashiers || !parsed.cashiers.length){
       var oldPin = (parsed.pins && parsed.pins.cashier) ? parsed.pins.cashier : "1111";
       parsed.cashiers = [{ id: "c1", name: "Cashier 1", pin: oldPin }];
@@ -802,6 +804,73 @@
     }
     return { start: rangeStart(state.reportRange), end: Date.now() };
   }
+  function filteredExpenses(){
+    var bounds = reportBounds();
+    return DATA.expenses.filter(function(e){ return e.timestamp >= bounds.start && e.timestamp <= bounds.end; });
+  }
+  function sumExpenses(list){ return list.reduce(function(t,e){ return t + e.amount; }, 0); }
+
+  function renderExpenseRows(list, canDelete){
+    if(list.length === 0) return '<div class="empty">No expenses recorded.</div>';
+    return list.slice().sort(function(a,b){ return b.timestamp - a.timestamp; }).map(function(e){
+      return '<div class="item-row">'+
+        '<div><div class="item-name">'+esc(e.description)+'</div>'+
+        '<div class="item-meta">'+esc(e.by || "Admin")+' · '+new Date(e.timestamp).toLocaleString()+'</div></div>'+
+        '<div style="display:flex; align-items:center; gap:8px;">'+
+          '<strong style="font-family:var(--mono);">'+money(e.amount)+'</strong>'+
+          (canDelete ? '<button class="icon-btn" data-delexp="'+e.id+'">Delete</button>' : '')+
+        '</div>'+
+      '</div>';
+    }).join("");
+  }
+
+  // Shared by admin and cashier. Both can add; only admin can delete.
+  function renderExpensesTab(isAdmin){
+    var t = new Date(); t.setHours(0,0,0,0);
+    var today = DATA.expenses.filter(function(e){ return e.timestamp >= t.getTime(); });
+    return '<div class="card">'+
+      '<h2 class="section-title">Add an expense</h2>'+
+      '<label class="field">What was it for?</label><input id="expDesc" placeholder="e.g. Transport, electricity, lunch">'+
+      '<label class="field">Amount</label><input id="expAmount" type="number" step="any" inputmode="decimal" placeholder="0.00">'+
+      '<button class="btn btn-primary" id="addExpenseBtn" style="margin-top:14px;">Add expense</button>'+
+      '</div>'+
+      '<div class="stat-grid" style="grid-template-columns:1fr;">'+statCard("Today\'s expenses", money(sumExpenses(today)), "--danger")+'</div>'+
+      '<div class="card"><h2 class="section-title">Today</h2>'+renderExpenseRows(today, isAdmin)+'</div>';
+  }
+
+  function wireExpensesTab(){
+    var addBtn = app.querySelector("#addExpenseBtn");
+    if(addBtn){
+      addBtn.addEventListener("click", function(){
+        var desc = app.querySelector("#expDesc").value.trim();
+        var amount = parseFloat(app.querySelector("#expAmount").value);
+        if(!desc){ toast("Enter what the expense was for"); return; }
+        if(isNaN(amount) || amount <= 0){ toast("Enter the amount"); return; }
+        DATA.expenses.push({
+          id: uid(), timestamp: Date.now(), description: desc, amount: amount,
+          by: state.currentCashier ? state.currentCashier.name : "Admin"
+        });
+        saveData();
+        toast("Expense added");
+        render();
+      });
+    }
+    wireExpenseDeletes();
+  }
+
+  function wireExpenseDeletes(){
+    app.querySelectorAll("[data-delexp]").forEach(function(b){
+      b.addEventListener("click", function(){
+        var id = b.getAttribute("data-delexp");
+        showConfirm("Delete this expense?", function(){
+          DATA.expenses = DATA.expenses.filter(function(e){ return e.id !== id; });
+          saveData();
+          render();
+        });
+      });
+    });
+  }
+
   function filteredSales(){
     var bounds = reportBounds();
     return DATA.sales.filter(function(s){ return s.timestamp >= bounds.start && s.timestamp <= bounds.end; });
@@ -947,12 +1016,13 @@
       '</header><main>';
 
     html += '<div class="tabs">'+
-      tabBtn("sell","Sell")+tabBtn("stock","Stock")+tabBtn("debtors","Debtors")+tabBtn("reports","Reports")+tabBtn("settings","Settings")+
+      tabBtn("sell","Sell")+tabBtn("stock","Stock")+tabBtn("debtors","Debtors")+tabBtn("expenses","Expenses")+tabBtn("reports","Reports")+tabBtn("settings","Settings")+
       '</div>';
 
     if(state.adminTab === "sell") html += renderProductGridHtml();
     if(state.adminTab === "stock") html += renderStockTab();
     if(state.adminTab === "debtors") html += renderDebtorsTab();
+    if(state.adminTab === "expenses") html += renderExpensesTab(true);
     if(state.adminTab === "reports") html += renderReportsTab();
     if(state.adminTab === "settings") html += renderSettingsTab();
 
@@ -1069,11 +1139,15 @@
         '</div>';
     }
 
+    var expList = filteredExpenses();
+    var expTotal = sumExpenses(expList);
     html += '<div class="stat-grid">'+
       statCard("Revenue", money(sum.revenue), "--stat-blue")+
-      statCard("Profit", money(sum.profit), "--accent")+
+      statCard("Gross profit", money(sum.profit), "--accent")+
       statCard("Cost of goods", money(sum.cost), "--warn")+
       statCard("Sales made", String(sum.count), "--stat-purple")+
+      statCard("Expenses", money(expTotal), "--danger")+
+      statCard("Net profit", money(sum.profit - expTotal), "--accent")+
       '</div>';
 
     html += '<div class="card"><h2 class="section-title">Items sold</h2>';
@@ -1104,6 +1178,8 @@
     }
     html += '</div>';
 
+    html += '<div class="card"><h2 class="section-title">Expenses</h2>'+renderExpenseRows(expList, true)+'</div>';
+
     html += '<div class="card"><h2 class="section-title">Recent sales</h2>';
     var recent = sales.slice().reverse().slice(0,25);
     if(recent.length === 0){
@@ -1123,7 +1199,7 @@
     var todayStr = new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
     html += '<div class="card">'+
       '<h2 class="section-title">Clear old sales</h2>'+
-      '<p class="muted-note">Removes sales made <strong>before</strong> the date you pick, so your reports start fresh from that day. Debtor records are not touched.</p>'+
+      '<p class="muted-note">Removes sales made <strong>before</strong> the date you pick, so your reports start fresh from that day. Expenses before that date are cleared too. Debtor records are not touched.</p>'+
       '<label class="field">Clear sales before</label>'+
       '<input type="date" id="clearBefore" value="'+todayStr+'">'+
       '<label style="display:flex; gap:8px; align-items:flex-start; margin-top:12px; font-size:13px;">'+
@@ -1141,6 +1217,7 @@
     var cutoff = new Date(dateStr + "T00:00:00").getTime();
     var removed = DATA.sales.filter(function(s){ return s.timestamp < cutoff; });
     DATA.sales = DATA.sales.filter(function(s){ return s.timestamp >= cutoff; });
+    DATA.expenses = DATA.expenses.filter(function(e){ return e.timestamp >= cutoff; });
     if(restock){
       removed.forEach(function(sale){
         sale.lines.forEach(function(l){
@@ -1263,6 +1340,7 @@
     }
 
     if(state.adminTab === "debtors") wireDebtorsTab();
+    if(state.adminTab === "expenses") wireExpensesTab();
 
     if(state.adminTab === "reports"){
       app.querySelectorAll("[data-range]").forEach(function(b){
@@ -1275,14 +1353,16 @@
       app.querySelectorAll("[data-sale]").forEach(function(row){
         row.addEventListener("click", function(){ openSaleDetail(row.getAttribute("data-sale")); });
       });
+      wireExpenseDeletes();
       app.querySelector("#clearSalesBtn").addEventListener("click", function(){
         var dateStr = app.querySelector("#clearBefore").value;
         if(!dateStr){ toast("Pick a date"); return; }
         var restock = app.querySelector("#clearRestock").checked;
         var cutoff = new Date(dateStr + "T00:00:00").getTime();
         var count = DATA.sales.filter(function(s){ return s.timestamp < cutoff; }).length;
-        if(count === 0){ toast("No sales before that date"); return; }
-        showConfirm("Delete " + count + " sale(s) made before " + new Date(cutoff).toLocaleDateString() + "?" +
+        var expCount = DATA.expenses.filter(function(e){ return e.timestamp < cutoff; }).length;
+        if(count === 0 && expCount === 0){ toast("Nothing before that date"); return; }
+        showConfirm("Delete " + count + " sale(s) and " + expCount + " expense(s) made before " + new Date(cutoff).toLocaleDateString() + "?" +
           (restock ? " The items will be put back into stock." : " Stock levels will stay as they are.") +
           " This cannot be undone — download a backup first if unsure.", function(){
           var n = clearSalesBefore(dateStr, restock);
@@ -1590,10 +1670,12 @@
     html += '<div class="tabs">'+
       '<button data-ctab="sell" class="'+(state.cashierTab==="sell"?"active":"")+'">Sell</button>'+
       '<button data-ctab="debtors" class="'+(state.cashierTab==="debtors"?"active":"")+'">Debtors</button>'+
+      '<button data-ctab="expenses" class="'+(state.cashierTab==="expenses"?"active":"")+'">Expenses</button>'+
       '</div>';
 
     if(state.cashierTab === "sell") html += renderProductGridHtml();
     if(state.cashierTab === "debtors") html += renderDebtorsTab();
+    if(state.cashierTab === "expenses") html += renderExpensesTab(false);
 
     html += '</main>';
     if(state.cashierTab === "sell") html += renderCartBarHtml();
@@ -1605,6 +1687,7 @@
     });
     if(state.cashierTab === "sell") wireProductGrid();
     if(state.cashierTab === "debtors") wireDebtorsTab();
+    if(state.cashierTab === "expenses") wireExpensesTab();
   }
 
   function hueForId(str){
