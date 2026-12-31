@@ -789,6 +789,12 @@
     return 0;
   }
   function reportBounds(){
+    if(state.reportRange === "yesterday"){
+      var t = new Date(); t.setHours(0,0,0,0);
+      var startToday = t.getTime();
+      var y = new Date(t.getFullYear(), t.getMonth(), t.getDate() - 1).getTime();
+      return { start: y, end: startToday - 1 };
+    }
     if(state.reportRange === "custom"){
       var start = state.reportCustomFrom ? new Date(state.reportCustomFrom + "T00:00:00").getTime() : 0;
       var end = state.reportCustomTo ? new Date(state.reportCustomTo + "T23:59:59.999").getTime() : Date.now();
@@ -1050,7 +1056,7 @@
     var sales = filteredSales();
     var sum = reportSummary(sales);
     var html = '<div class="tabs" style="margin-bottom:14px;">'+
-      rangeBtn("today","Today")+rangeBtn("week","7 days")+rangeBtn("month","30 days")+rangeBtn("all","All time")+rangeBtn("custom","Custom")+
+      rangeBtn("today","Today")+rangeBtn("yesterday","Yesterday")+rangeBtn("week","7 days")+rangeBtn("month","30 days")+rangeBtn("all","All time")+rangeBtn("custom","Custom")+
       '</div>';
 
     if(state.reportRange === "custom"){
