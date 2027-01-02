@@ -481,6 +481,10 @@
     cart: {}, // itemId -> qty
     checkoutPayment: { type: "cash", name: "", phone: "" },
     currentCashier: null,
+    mySalesDay: "today",
+    expRange: "today",
+    expFrom: "",
+    expTo: "",
     editingItemId: null,
     lastReceipt: null
   };
@@ -691,8 +695,12 @@
   function recordPayment(id, amount){
     var debt = DATA.debts.find(function(d){ return d.id === id; });
     if(!debt) return;
-    debt.paid = Math.min(debt.total, debt.paid + amount);
+    var applied = Math.min(amount, debtBalance(debt));
+    if(applied <= 0) return;
+    debt.paid = Math.min(debt.total, debt.paid + applied);
     debt.settled = debtBalance(debt) <= 0;
+    if(!debt.payments) debt.payments = [];
+    debt.payments.push({ timestamp: Date.now(), amount: applied, by: state.currentCashier ? state.currentCashier.name : "Admin" });
     saveData();
   }
   function deleteDebt(id){
@@ -790,20 +798,110 @@
     if(range === "month") return d.getTime() - 29*24*3600*1000;
     return 0;
   }
-  function reportBounds(){
-    if(state.reportRange === "yesterday"){
+  function boundsFor(range, customFrom, customTo){
+    if(range === "yesterday"){
       var t = new Date(); t.setHours(0,0,0,0);
       var startToday = t.getTime();
       var y = new Date(t.getFullYear(), t.getMonth(), t.getDate() - 1).getTime();
       return { start: y, end: startToday - 1 };
     }
-    if(state.reportRange === "custom"){
-      var start = state.reportCustomFrom ? new Date(state.reportCustomFrom + "T00:00:00").getTime() : 0;
-      var end = state.reportCustomTo ? new Date(state.reportCustomTo + "T23:59:59.999").getTime() : Date.now();
+    if(range === "custom"){
+      var start = customFrom ? new Date(customFrom + "T00:00:00").getTime() : 0;
+      var end = customTo ? new Date(customTo + "T23:59:59.999").getTime() : Date.now();
       return { start: start, end: end };
     }
-    return { start: rangeStart(state.reportRange), end: Date.now() };
+    return { start: rangeStart(range), end: Date.now() };
   }
+  function reportBounds(){
+    return boundsFor(state.reportRange, state.reportCustomFrom, state.reportCustomTo);
+  }
+  // ---- cashier "My sales": what this person sold and should have in the till ----
+  function dayRange(daysAgo){
+    var t = new Date(); t.setHours(0,0,0,0);
+    var start = new Date(t.getFullYear(), t.getMonth(), t.getDate() - daysAgo).getTime();
+    var end = daysAgo === 0 ? Date.now() : new Date(t.getFullYear(), t.getMonth(), t.getDate() - daysAgo + 1).getTime() - 1;
+    return { start: start, end: end };
+  }
+
+  function mySalesSummary(name, range){
+    function inRange(ts){ return ts >= range.start && ts <= range.end; }
+    var mine = DATA.sales.filter(function(s){ return (s.soldBy || "Admin") === name && inRange(s.timestamp); });
+    var cash = 0, credit = 0, perItem = {};
+    mine.forEach(function(s){
+      if(s.paymentType === "credit") credit += s.total; else cash += s.total;
+      s.lines.forEach(function(l){
+        if(!perItem[l.name]) perItem[l.name] = { qty: 0, amount: 0 };
+        perItem[l.name].qty = round3(perItem[l.name].qty + l.qty);
+        perItem[l.name].amount += l.qty * l.sellPrice;
+      });
+    });
+    var received = 0;
+    DATA.debts.forEach(function(d){
+      (d.payments || []).forEach(function(p){ if(p.by === name && inRange(p.timestamp)) received += p.amount; });
+    });
+    var expenses = DATA.expenses.filter(function(e){ return (e.by || "Admin") === name && inRange(e.timestamp); })
+                                .reduce(function(t,e){ return t + e.amount; }, 0);
+    return { sales: mine, cash: cash, credit: credit, total: cash + credit, perItem: perItem,
+             received: received, expenses: expenses, expectedCash: cash + received - expenses };
+  }
+
+  function renderMySalesTab(){
+    var name = state.currentCashier ? state.currentCashier.name : "Admin";
+    var day = state.mySalesDay === "yesterday" ? 1 : 0;
+    var sum = mySalesSummary(name, dayRange(day));
+
+    var html = '<div class="tabs" style="margin-bottom:14px;">'+
+      '<button data-mysday="today" class="'+(day===0?"active":"")+'">Today</button>'+
+      '<button data-mysday="yesterday" class="'+(day===1?"active":"")+'">Yesterday</button>'+
+      '</div>';
+
+    html += '<div class="stat-grid">'+
+      statCard("Total sold", money(sum.total), "--stat-blue")+
+      statCard("Cash sales", money(sum.cash), "--accent")+
+      statCard("Credit sales", money(sum.credit), "--warn")+
+      statCard("Debtor payments received", money(sum.received), "--stat-purple")+
+      '</div>';
+
+    html += '<div class="card">'+
+      '<h2 class="section-title">Cash to have in hand</h2>'+
+      '<table class="report-table"><tbody>'+
+        '<tr><td>Cash sales</td><td class="num">'+money(sum.cash)+'</td></tr>'+
+        '<tr><td>+ Debtor payments received</td><td class="num">'+money(sum.received)+'</td></tr>'+
+        '<tr><td>− Expenses you recorded</td><td class="num">'+money(sum.expenses)+'</td></tr>'+
+        '<tr><td><strong>Expected cash</strong></td><td class="num"><strong>'+money(sum.expectedCash)+'</strong></td></tr>'+
+      '</tbody></table>'+
+      '<p class="muted-note">Credit sales are not counted as cash. Expenses are taken off on the basis that they were paid from the till.</p>'+
+      '</div>';
+
+    html += '<div class="card"><h2 class="section-title">Items sold</h2>';
+    var names = Object.keys(sum.perItem);
+    if(names.length === 0){
+      html += '<div class="empty">No sales in this period.</div>';
+    } else {
+      html += '<table class="report-table"><thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Amount</th></tr></thead><tbody>';
+      names.sort(function(a,b){ return sum.perItem[b].amount - sum.perItem[a].amount; }).forEach(function(n){
+        html += '<tr><td>'+esc(n)+'</td><td class="num">'+fmtQty(sum.perItem[n].qty)+'</td><td class="num">'+money(sum.perItem[n].amount)+'</td></tr>';
+      });
+      html += '</tbody></table>';
+    }
+    html += '</div>';
+
+    html += '<div class="card"><h2 class="section-title">Your sales</h2>';
+    if(sum.sales.length === 0){
+      html += '<div class="empty">Nothing here yet.</div>';
+    } else {
+      sum.sales.slice().reverse().forEach(function(sale){
+        var items = sale.lines.map(function(l){ return fmtQty(l.qty)+"x "+l.name; }).join(", ");
+        html += '<div class="item-row"><div>'+
+          '<div class="item-name">'+money(sale.total)+(sale.paymentType==="credit" ? ' <span class="pill pill-warn">Credit</span>' : '')+'</div>'+
+          '<div class="item-meta">'+new Date(sale.timestamp).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"})+' · '+esc(items)+'</div>'+
+        '</div></div>';
+      });
+    }
+    html += '</div>';
+    return html;
+  }
+
   function filteredExpenses(){
     var bounds = reportBounds();
     return DATA.expenses.filter(function(e){ return e.timestamp >= bounds.start && e.timestamp <= bounds.end; });
@@ -824,21 +922,42 @@
     }).join("");
   }
 
-  // Shared by admin and cashier. Both can add; only admin can delete.
+  var RANGE_LABELS = { today:"Today", yesterday:"Yesterday", week:"Last 7 days", month:"Last 30 days", all:"All time", custom:"Custom range" };
+  function expRangeBtn(id,label){ return '<button data-exprange="'+id+'" class="'+(state.expRange===id?"active":"")+'">'+label+'</button>'; }
+
+  // Shared by admin and cashier. Both can add and look back over any period; only admin can delete.
   function renderExpensesTab(isAdmin){
-    var t = new Date(); t.setHours(0,0,0,0);
-    var today = DATA.expenses.filter(function(e){ return e.timestamp >= t.getTime(); });
-    return '<div class="card">'+
+    var b = boundsFor(state.expRange, state.expFrom, state.expTo);
+    var list = DATA.expenses.filter(function(e){ return e.timestamp >= b.start && e.timestamp <= b.end; });
+    var html = '<div class="card">'+
       '<h2 class="section-title">Add an expense</h2>'+
       '<label class="field">What was it for?</label><input id="expDesc" placeholder="e.g. Transport, electricity, lunch">'+
       '<label class="field">Amount</label><input id="expAmount" type="number" step="any" inputmode="decimal" placeholder="0.00">'+
       '<button class="btn btn-primary" id="addExpenseBtn" style="margin-top:14px;">Add expense</button>'+
-      '</div>'+
-      '<div class="stat-grid" style="grid-template-columns:1fr;">'+statCard("Today\'s expenses", money(sumExpenses(today)), "--danger")+'</div>'+
-      '<div class="card"><h2 class="section-title">Today</h2>'+renderExpenseRows(today, isAdmin)+'</div>';
+      '</div>';
+
+    html += '<div class="tabs" style="margin-bottom:14px;">'+
+      expRangeBtn("today","Today")+expRangeBtn("yesterday","Yesterday")+expRangeBtn("week","7 days")+expRangeBtn("month","30 days")+expRangeBtn("custom","Custom")+
+      '</div>';
+    if(state.expRange === "custom"){
+      html += '<div class="card"><div class="row">'+
+        '<div><label class="field">From</label><input type="date" id="expFromInput" value="'+esc(state.expFrom)+'"></div>'+
+        '<div><label class="field">To</label><input type="date" id="expToInput" value="'+esc(state.expTo)+'"></div>'+
+        '</div><p class="muted-note">Leave "To" blank to include up to now.</p></div>';
+    }
+
+    html += '<div class="stat-grid" style="grid-template-columns:1fr;">'+statCard("Total expenses — "+RANGE_LABELS[state.expRange], money(sumExpenses(list)), "--danger")+'</div>'+
+      '<div class="card"><h2 class="section-title">'+RANGE_LABELS[state.expRange]+'</h2>'+renderExpenseRows(list, isAdmin)+'</div>';
+    return html;
   }
 
   function wireExpensesTab(){
+    app.querySelectorAll("[data-exprange]").forEach(function(b){
+      b.addEventListener("click", function(){ state.expRange = b.getAttribute("data-exprange"); render(); });
+    });
+    var ef = app.querySelector("#expFromInput"), et = app.querySelector("#expToInput");
+    if(ef) ef.addEventListener("change", function(){ state.expFrom = ef.value; render(); });
+    if(et) et.addEventListener("change", function(){ state.expTo = et.value; render(); });
     var addBtn = app.querySelector("#addExpenseBtn");
     if(addBtn){
       addBtn.addEventListener("click", function(){
@@ -1669,11 +1788,13 @@
 
     html += '<div class="tabs">'+
       '<button data-ctab="sell" class="'+(state.cashierTab==="sell"?"active":"")+'">Sell</button>'+
+      '<button data-ctab="mysales" class="'+(state.cashierTab==="mysales"?"active":"")+'">My sales</button>'+
       '<button data-ctab="debtors" class="'+(state.cashierTab==="debtors"?"active":"")+'">Debtors</button>'+
       '<button data-ctab="expenses" class="'+(state.cashierTab==="expenses"?"active":"")+'">Expenses</button>'+
       '</div>';
 
     if(state.cashierTab === "sell") html += renderProductGridHtml();
+    if(state.cashierTab === "mysales") html += renderMySalesTab();
     if(state.cashierTab === "debtors") html += renderDebtorsTab();
     if(state.cashierTab === "expenses") html += renderExpensesTab(false);
 
@@ -1686,6 +1807,11 @@
       b.addEventListener("click", function(){ state.cashierTab = b.getAttribute("data-ctab"); render(); });
     });
     if(state.cashierTab === "sell") wireProductGrid();
+    if(state.cashierTab === "mysales"){
+      app.querySelectorAll("[data-mysday]").forEach(function(b){
+        b.addEventListener("click", function(){ state.mySalesDay = b.getAttribute("data-mysday"); render(); });
+      });
+    }
     if(state.cashierTab === "debtors") wireDebtorsTab();
     if(state.cashierTab === "expenses") wireExpensesTab();
   }
